@@ -1,0 +1,18 @@
+// Оболочка открывается даже без сети, чтобы черновик промпта был под рукой.
+const C = 'pult-1', F = ['./', 'app.js', 'style.css', 'manifest.webmanifest', 'icon-192.png'];
+self.addEventListener('install', e => e.waitUntil(caches.open(C).then(c => c.addAll(F)).then(() => self.skipWaiting())));
+self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', e => {
+  const u = new URL(e.request.url);
+  if (e.request.method !== 'GET' || u.origin !== location.origin || u.pathname.startsWith('/api/') || u.pathname === '/ws') return;
+  e.respondWith((async () => {
+    const c = await caches.open(C);
+    try {
+      const r = await fetch(e.request, { signal: AbortSignal.timeout(5000) });
+      if (r.ok) await c.put(e.request, r.clone());
+      return r;
+    } catch (err) {
+      return (await c.match(e.request)) || Response.error();
+    }
+  })());
+});

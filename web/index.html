@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Пульт</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="theme-color" content="#14171c">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<form id="login" hidden>
+  <h1>Пульт</h1>
+  <label for="pass">Пароль</label>
+  <input id="pass" type="password" autocomplete="current-password" required>
+  <button class="main">Войти</button>
+  <p id="loginErr" role="alert"></p>
+</form>
+
+<main id="app" hidden>
+  <div id="stage">
+    <div id="view"><canvas id="screen" width="16" height="9"></canvas></div>
+    <svg id="cursor" viewBox="0 0 16 22" aria-hidden="true"><path d="M1 1v16l4-3.6 2.7 6.4 3-1.3L8 12.3h5.6z" fill="#fff" stroke="#000" stroke-width="1.3"/></svg>
+    <div id="note" role="status">Подключаюсь…</div>
+    <textarea id="kbd" aria-label="Ввод с клавиатуры" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+  </div>
+  <div id="keys" aria-label="Клавиши"></div>
+  <nav id="bar">
+    <button id="bKbd">Клавиши</button>
+    <button id="bPrompt">Промпт</button>
+    <button id="bQuick">Кнопки</button>
+    <button id="bFiles">Файлы</button>
+    <button id="bMore">Ещё</button>
+  </nav>
+
+  <section class="sheet" id="sPrompt" hidden>
+    <header><h2>Промпт</h2><button data-close>Закрыть</button></header>
+    <textarea id="prompt" rows="6" placeholder="Напишите или надиктуйте. Черновик сохраняется, даже если пропадёт связь."></textarea>
+    <div class="row">
+      <button class="main" id="pSend">Вставить и Enter</button>
+      <button id="pPaste">Только вставить</button>
+    </div>
+    <div class="row">
+      <button id="pCopy">Скопировать выделенное с компа</button>
+      <button id="pClear">Очистить</button>
+    </div>
+    <p id="pMsg" role="status"></p>
+    <div id="hist"></div>
+  </section>
+
+  <section class="sheet" id="sQuick" hidden>
+    <header><h2>Быстрые кнопки</h2><button data-close>Закрыть</button></header>
+    <div id="quick" class="grid"></div>
+    <details>
+      <summary>Настроить</summary>
+      <div id="quickEdit"></div>
+      <form id="quickAdd">
+        <input name="label" placeholder="Название" aria-label="Название" required maxlength="40">
+        <select name="kind" aria-label="Действие"><option value="keys">Нажать клавиши</option><option value="run">Запустить</option></select>
+        <input name="val" placeholder="ctrl+shift+t" aria-label="Клавиши или команда" required maxlength="250" autocapitalize="off">
+        <button class="main">Добавить</button>
+      </form>
+      <p id="qMsg" role="alert"></p>
+    </details>
+  </section>
+
+  <section class="sheet" id="sFiles" hidden>
+    <header><h2>Файлы</h2><button data-close>Закрыть</button></header>
+    <label class="btn main">Отправить на комп<input id="up" type="file" multiple hidden></label>
+    <p id="fMsg" role="status"></p>
+    <p id="fDir" class="dim"></p>
+    <ul id="fList"></ul>
+  </section>
+
+  <section class="sheet" id="sMore" hidden>
+    <header><h2>Ещё</h2><button data-close>Закрыть</button></header>
+    <fieldset id="touch"><legend>Управление пальцем</legend>
+      <label><input type="radio" name="touch" value="pad"> Тачпад</label>
+      <label><input type="radio" name="touch" value="tap"> Касание по месту</label>
+    </fieldset>
+    <fieldset id="mode"><legend>Картинка</legend>
+      <label><input type="radio" name="mode" value="auto"> Авто</label>
+      <label><input type="radio" name="mode" value="sharp"> Чёткая</label>
+      <label><input type="radio" name="mode" value="save"> Экономия</label>
+    </fieldset>
+    <div class="grid">
+      <button id="mDisplay" hidden>Другой монитор</button>
+      <button id="mFull">Во весь экран</button>
+      <button id="mCad">Ctrl+Alt+Del</button>
+      <button id="mLock">Заблокировать комп</button>
+      <button id="mOut">Выйти</button>
+    </div>
+    <p class="dim" id="stat"></p>
+    <p class="dim">Один палец двигает курсор, касание нажимает. Удержание: правая кнопка, удержание и движение: перетаскивание. Два пальца: прокрутка и масштаб.</p>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
