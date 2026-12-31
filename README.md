@@ -88,3 +88,7 @@ flowchart LR
     GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/pult.exe .
 
 На Linux `go run . /папка` запускает демо с нарисованным экраном, пароль `demo-password`.
+
+## Лицензия
+
+[MIT](LICENSE)
