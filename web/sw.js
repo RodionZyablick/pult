@@ -1,10 +1,10 @@
 // Оболочка открывается даже без сети, чтобы черновик промпта был под рукой.
-const C = 'pult-1', F = ['./', 'app.js', 'style.css', 'manifest.webmanifest', 'icon-192.png'];
+const C = 'pult-2', F = ['./', 'app.js', 'style.css', 'manifest.webmanifest', 'icon-192.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(C).then(c => c.addAll(F)).then(() => self.skipWaiting())));
-self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('activate', e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(n => n !== C).map(n => caches.delete(n)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {
   const u = new URL(e.request.url);
-  if (e.request.method !== 'GET' || u.origin !== location.origin || u.pathname.startsWith('/api/') || u.pathname === '/ws') return;
+  if (e.request.method !== 'GET' || u.origin !== location.origin || u.pathname.startsWith('/api/') || u.pathname === '/ws' || u.pathname.endsWith('.apk')) return;
   e.respondWith((async () => {
     const c = await caches.open(C);
     try {

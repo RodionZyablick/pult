@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"time"
 )
 
 var demo struct {
@@ -25,18 +26,29 @@ var demo struct {
 
 func platformInit() {}
 
-type demoCap struct{ img *image.RGBA }
+type demoCap struct {
+	img   *image.RGBA
+	f     *Frame
+	start time.Time
+}
 
-func newCapturer() Capturer { return &demoCap{image.NewRGBA(image.Rect(0, 0, 1920, 1080))} }
+func newCapturer() Capturer {
+	return &demoCap{image.NewRGBA(image.Rect(0, 0, 1920, 1080)), newFrame(1920, 1080), time.Now()}
+}
 
 func (c *demoCap) Displays() []Display { return []Display{{0, 0, 1920, 1080}, {1920, 0, 1920, 1080}} }
 func (c *demoCap) Close()              {}
-func (c *demoCap) Cursor() (int, int, bool) {
+func (c *demoCap) SetCompat(bool)      {}
+func (c *demoCap) Method() string      { return "демо" }
+func (c *demoCap) Cursor() (int, int, string, bool) {
 	demo.Lock()
 	defer demo.Unlock()
-	return demo.x, demo.y, true
+	if demo.x > 200 && demo.x < 1500 && demo.y > 160 && demo.y < 900 {
+		return demo.x, demo.y, "text", true
+	}
+	return demo.x, demo.y, "default", true
 }
-func (c *demoCap) Capture(d Display) (*image.RGBA, error) {
+func (c *demoCap) Capture(d Display) (*Frame, bool, error) {
 	demo.Lock()
 	defer demo.Unlock()
 	fill := func(r image.Rectangle, k color.RGBA) {
@@ -49,10 +61,17 @@ func (c *demoCap) Capture(d Display) (*image.RGBA, error) {
 		fill(image.Rect(240, 200+i*30, 500+(i*397)%900, 212+i*30), color.RGBA{70, 70, 80, 255})
 	}
 	fill(image.Rect(0, 1032, 1920, 1080), color.RGBA{20, 22, 30, 255})
+	if os.Getenv("PULT_DEMO_MOVE") != "" { // движущийся объект для проверки видео
+		x := int(time.Since(c.start).Milliseconds()/3) % 1700
+		fill(image.Rect(x, 930, x+200, 1010), color.RGBA{255, 181, 71, 255})
+	}
 	for _, p := range demo.marks {
 		fill(image.Rect(p.X-8, p.Y-8, p.X+8, p.Y+8), color.RGBA{230, 60, 60, 255})
 	}
-	return c.img, nil
+	for i := 0; i < len(c.f.Pix); i += 4 {
+		c.f.Pix[i], c.f.Pix[i+1], c.f.Pix[i+2] = c.img.Pix[i+2], c.img.Pix[i+1], c.img.Pix[i]
+	}
+	return c.f, true, nil
 }
 
 type demoInput struct{}
@@ -100,6 +119,10 @@ func main() {
 		cfg.setPassword("demo-password")
 	}
 	s := &Server{cfg: cfg, in: newInput(), newCap: newCapturer}
+	s.peers.run = func(...string) ([]byte, error) {
+		return []byte(`{"Self":{"HostName":"RABOTA","DNSName":"rabota.demo.ts.net.","OS":"windows"},"Peer":{"a":{"HostName":"DOM","DNSName":"dom.demo.ts.net.","OS":"windows","Online":true},"b":{"HostName":"SERVER","DNSName":"server.demo.ts.net.","OS":"windows"}}}`), nil
+	}
+	s.peers.probe = func(string) bool { return true }
 	p := os.Getenv("PULT_DEMO_PORT")
 	if p == "" {
 		p = port

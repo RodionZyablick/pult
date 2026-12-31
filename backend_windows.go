@@ -2,8 +2,9 @@ package main
 
 import (
 	"errors"
-	"image"
+	"log"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -24,7 +25,8 @@ var (
 	pSetDpiCtx           = user32.NewProc("SetProcessDpiAwarenessContext")
 	pEnumDisplayMonitors = user32.NewProc("EnumDisplayMonitors")
 	pGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
-	pGetCursorPos        = user32.NewProc("GetCursorPos")
+	pGetCursorInfo       = user32.NewProc("GetCursorInfo")
+	pLoadCursor          = user32.NewProc("LoadCursorW")
 	pSendInput           = user32.NewProc("SendInput")
 	pMapVirtualKey       = user32.NewProc("MapVirtualKeyW")
 	pLockWorkStation     = user32.NewProc("LockWorkStation")
@@ -58,10 +60,11 @@ type threadDesktop struct {
 	name string
 }
 
-func (t *threadDesktop) sync() {
+// sync возвращает true, если стол сменился.
+func (t *threadDesktop) sync() bool {
 	h, _, _ := pOpenInputDesktop.Call(0, 0, 0x01FF)
 	if h == 0 {
-		return
+		return false
 	}
 	var buf [128]uint16
 	var n uint32
@@ -69,16 +72,17 @@ func (t *threadDesktop) sync() {
 	name := windows.UTF16ToString(buf[:])
 	if t.h != 0 && name == t.name {
 		pCloseDesktop.Call(h)
-		return
+		return false
 	}
 	if ok, _, _ := pSetThreadDesktop.Call(h); ok == 0 {
 		pCloseDesktop.Call(h)
-		return
+		return false
 	}
 	if t.h != 0 {
 		pCloseDesktop.Call(t.h)
 	}
 	t.h, t.name = h, name
+	return true
 }
 
 type rect struct{ L, T, R, B int32 }
@@ -95,15 +99,25 @@ type winCap struct {
 	old    uintptr
 	bits   unsafe.Pointer
 	w, h   int
-	img    *image.RGBA
+	img    *Frame
 	mons   []Display
 	monsAt time.Time
+
+	compat  bool
+	dup     *duplicator
+	dupOf   Display
+	dupTry  time.Time
+	dupLive bool // от DXGI уже пришёл хотя бы один кадр
+	dupErr  string
 }
 
 func newCapturer() Capturer { return &winCap{} }
 
 func (c *winCap) Displays() []Display {
-	c.desk.sync()
+	if c.desk.sync() { // экран блокировки или UAC: захват надо открыть заново
+		c.closeDup()
+		c.dupTry = time.Time{}
+	}
 	if time.Since(c.monsAt) < time.Second && len(c.mons) > 0 {
 		return c.mons
 	}
@@ -128,7 +142,65 @@ func (c *winCap) free() {
 	}
 }
 
-func (c *winCap) Close() { c.free() }
+func (c *winCap) Close() { c.closeDup(); c.free() }
+
+func (c *winCap) closeDup() {
+	if c.dup != nil {
+		c.dup.close()
+		c.dup, c.dupLive = nil, false
+	}
+}
+
+func (c *winCap) SetCompat(v bool) {
+	if v && !c.compat {
+		c.closeDup()
+	}
+	c.compat = v
+}
+
+func (c *winCap) Method() string {
+	if c.dupLive {
+		return "DXGI"
+	}
+	return "GDI"
+}
+
+// Capture берёт кадр у видеокарты, а если она не отдаёт, снимает экран через GDI.
+func (c *winCap) Capture(d Display) (*Frame, bool, error) {
+	if c.img == nil || c.img.W != d.W || c.img.H != d.H {
+		c.img = newFrame(d.W, d.H)
+		c.closeDup()
+	}
+	if c.dup != nil && c.dupOf != d {
+		c.closeDup()
+		c.dupTry = time.Time{}
+	}
+	if !c.compat && c.dup == nil && time.Since(c.dupTry) > 2*time.Second {
+		c.dupTry = time.Now()
+		dup, err := openDuplicator(d)
+		if err == nil {
+			c.dup, c.dupOf, c.dupErr = dup, d, ""
+		} else if e := err.Error(); e != c.dupErr {
+			c.dupErr = e
+			log.Print(e, ", снимаю экран через GDI")
+		}
+	}
+	if c.dup != nil {
+		switch c.dup.grab(c.img) {
+		case 1:
+			c.dupLive = true
+			return c.img, true, nil
+		case 0:
+			if c.dupLive {
+				return c.img, false, nil
+			}
+		default:
+			c.closeDup()
+			c.dupTry = time.Time{}
+		}
+	}
+	return c.gdi(d)
+}
 
 func (c *winCap) alloc(screen uintptr, w, h int) error {
 	c.free()
@@ -153,40 +225,59 @@ func (c *winCap) alloc(screen uintptr, w, h int) error {
 	}
 	c.old, _, _ = pSelectObject.Call(dc, bmp)
 	c.dc, c.bmp, c.w, c.h = dc, bmp, w, h
-	c.img = image.NewRGBA(image.Rect(0, 0, w, h))
 	return nil
 }
 
-func (c *winCap) Capture(d Display) (*image.RGBA, error) {
+func (c *winCap) gdi(d Display) (*Frame, bool, error) {
 	screen, _, _ := pGetDC.Call(0)
 	if screen == 0 {
-		return nil, errors.New("GetDC")
+		return nil, false, errors.New("GetDC")
 	}
 	defer pReleaseDC.Call(0, screen)
 	if c.dc == 0 || c.w != d.W || c.h != d.H {
 		if err := c.alloc(screen, d.W, d.H); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	ok, _, err := pBitBlt.Call(c.dc, 0, 0, uintptr(d.W), uintptr(d.H), screen, uintptr(d.X), uintptr(d.Y), 0x00CC0020)
 	if ok == 0 {
 		c.free()
-		return nil, err
+		return nil, false, err
 	}
 	pGdiFlush.Call()
-	n := d.W * d.H
-	src := unsafe.Slice((*uint32)(c.bits), n)
-	dst := unsafe.Slice((*uint32)(unsafe.Pointer(&c.img.Pix[0])), n)
-	for i, v := range src { // BGRX → RGBA
-		dst[i] = v&0xFF00 | v>>16&0xFF | v&0xFF<<16 | 0xFF000000
-	}
-	return c.img, nil
+	copy(c.img.Pix, unsafe.Slice((*byte)(c.bits), d.W*d.H*4))
+	return c.img, true, nil
 }
 
-func (c *winCap) Cursor() (int, int, bool) {
-	var p struct{ X, Y int32 }
-	ok, _, _ := pGetCursorPos.Call(uintptr(unsafe.Pointer(&p)))
-	return int(p.X), int(p.Y), ok != 0
+// Стандартные курсоры Windows и их имена в CSS.
+var cursorNames = sync.OnceValue(func() map[uintptr]string {
+	m := map[uintptr]string{}
+	for id, n := range map[uintptr]string{32512: "default", 32513: "text", 32514: "wait", 32515: "crosshair", 32642: "nwse-resize",
+		32643: "nesw-resize", 32644: "ew-resize", 32645: "ns-resize", 32646: "move", 32648: "not-allowed", 32649: "pointer", 32650: "progress"} {
+		if h, _, _ := pLoadCursor.Call(0, id); h != 0 {
+			m[h] = n
+		}
+	}
+	return m
+})
+
+func (c *winCap) Cursor() (int, int, string, bool) {
+	ci := struct {
+		Size, Flags uint32
+		Cursor      uintptr
+		X, Y        int32
+	}{}
+	ci.Size = uint32(unsafe.Sizeof(ci))
+	if ok, _, _ := pGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci))); ok == 0 {
+		return 0, 0, "", false
+	}
+	shape := cursorNames()[ci.Cursor]
+	if ci.Flags&1 == 0 {
+		shape = "none"
+	} else if shape == "" {
+		shape = "default"
+	}
+	return int(ci.X), int(ci.Y), shape, true
 }
 
 // winInput выполняет весь ввод в одном потоке, привязанном к активному столу.

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"log"
 	"runtime"
@@ -11,12 +13,9 @@ import (
 	"github.com/coder/websocket"
 )
 
-type level struct {
-	scale, q int
-	fps      int
-}
+// Качество JPEG, когда видео недоступно: от лучшего к самой слабой сети.
+type level struct{ scale, q, fps int }
 
-// От лучшего качества к самой слабой сети.
 var levels = []level{{1, 78, 18}, {1, 60, 12}, {1, 42, 8}, {2, 50, 6}, {2, 30, 3}}
 
 type inMsg struct {
@@ -31,6 +30,7 @@ type inMsg struct {
 	S    string  `json:"s"`
 	ID   string  `json:"id"`
 	Mode string  `json:"mode"`
+	H264 bool    `json:"h264"`
 }
 
 type session struct {
@@ -46,7 +46,11 @@ type session struct {
 	mode     string // auto, sharp, save
 	display  int
 	paused   bool
+	ready    bool // клиент сообщил, что умеет показывать
 	refresh  bool
+	video    bool // клиент умеет H.264
+	compat   bool
+	rate     *rate
 	cur      Display
 
 	wake chan struct{}
@@ -55,8 +59,10 @@ type session struct {
 }
 
 type sent struct {
-	at   time.Time
-	size int
+	at    time.Time
+	size  int
+	key   bool
+	video bool
 }
 
 func (s *session) sendJSON(v any) {
@@ -89,6 +95,10 @@ func (s *session) ack(n uint32) {
 	}
 	delete(s.inflight, n)
 	rtt := time.Since(f.at)
+	if f.video {
+		s.rate.ack(rtt, f.size, f.key, time.Now())
+		return
+	}
 	switch {
 	case rtt > 900*time.Millisecond:
 		s.good = 0
@@ -120,123 +130,264 @@ func (s *session) stream(newCap func() Capturer) {
 	c := newCap()
 	defer c.Close()
 	var (
-		t          tiler
-		seq        uint32
-		lastDirty  = time.Now()
-		lastCur    [2]int
-		lastLvl    = -1
-		failed     bool
-		nDisplays  = -1
-		lastSentQ  int
-		retryDelay = 300 * time.Millisecond
+		pic                       = pictures{s: s}
+		vid                       = video{s: s}
+		lastX, lastY, lastDisplay = -1, -1, -1
+		lastShape, lastMethod     string
+		failed                    bool
+		nDisplays                 = -1
 	)
-	sleep := func(d time.Duration) bool {
+	defer vid.close()
+	sleep := func(d time.Duration) {
+		if d <= 0 {
+			return
+		}
 		select {
 		case <-s.ctx.Done():
-			return false
 		case <-s.wake:
-			return true
 		case <-time.After(d):
-			return true
 		}
 	}
+	next := time.Now()
 	for s.ctx.Err() == nil {
-		start := time.Now()
 		s.mu.Lock()
-		busy, paused := len(s.inflight) >= 2, s.paused
-		li, disp := s.currentLevel(), s.display
-		if s.refresh {
-			t.reset()
-			s.refresh = false
+		paused, disp, isVideo, compat := s.paused || !s.ready, s.display, s.video && haveH264 && !vid.broken, s.compat
+		fps := levels[s.currentLevel()].fps
+		full := 2
+		if isVideo {
+			fps = s.rate.fps(s.mode)
+			full = s.rate.inflight(fps)
 		}
+		busy := len(s.inflight) >= full
+		refresh := s.refresh
+		s.refresh = false
 		s.mu.Unlock()
-		if busy || paused {
+		if refresh {
+			pic.t.reset()
+			vid.force = true
+		}
+		if paused {
 			sleep(time.Second)
 			continue
 		}
+		if busy { // ждём подтверждения, кадры не копим
+			sleep(200 * time.Millisecond)
+			continue
+		}
+		if d := time.Until(next); d > 0 { // ровный темп кадров
+			time.Sleep(d)
+		}
+		next = time.Now().Add(time.Second / time.Duration(fps))
+
+		c.SetCompat(compat)
 		ds := c.Displays()
 		if len(ds) == 0 {
-			sleep(retryDelay)
+			time.Sleep(300 * time.Millisecond)
 			continue
 		}
 		disp %= len(ds)
-		if len(ds) != nDisplays {
-			nDisplays = len(ds)
+		if len(ds) != nDisplays || disp != lastDisplay {
+			nDisplays, lastDisplay = len(ds), disp
 			s.sendJSON(map[string]any{"t": "displays", "n": nDisplays, "i": disp})
 		}
 		d := ds[disp]
 		s.mu.Lock()
 		s.cur = d
 		s.mu.Unlock()
-		img, err := c.Capture(d)
+		if x, y, shape, ok := c.Cursor(); ok && (x != lastX || y != lastY || shape != lastShape) {
+			lastX, lastY, lastShape = x, y, shape
+			s.sendJSON(map[string]any{"t": "cur", "x": float64(x-d.X) / float64(d.W), "y": float64(y-d.Y) / float64(d.H), "s": shape})
+		}
+		f, changed, err := c.Capture(d)
 		if err != nil {
 			if !failed {
 				log.Print("захват экрана: ", err)
 				s.sendJSON(map[string]any{"t": "noscreen"})
 				failed = true
 			}
-			sleep(retryDelay)
+			time.Sleep(300 * time.Millisecond)
 			continue
 		}
 		failed = false
-		if x, y, ok := c.Cursor(); ok && lastCur != [2]int{x, y} {
-			lastCur = [2]int{x, y}
-			s.sendJSON(map[string]any{"t": "cur", "x": float64(x-d.X) / float64(d.W), "y": float64(y-d.Y) / float64(d.H)})
+		if m := c.Method(); m != lastMethod {
+			lastMethod = m
+			log.Print("способ захвата: ", m)
+			s.sendJSON(map[string]any{"t": "method", "s": m})
 		}
-		lv := levels[li]
-		if li != lastLvl {
-			lastLvl = li
-			s.sendJSON(map[string]any{"t": "level", "n": li})
-		}
-		base := 1
-		for d.W/base > 2600 { // 4K на телефоне не нужен
-			base++
-		}
-		img = shrink(img, base*lv.scale)
-		dirty := t.diff(img)
-		rs := t.rects(dirty)
-		lastSentQ = lv.q
-		if len(rs) > 0 {
-			lastDirty = start
-			for i, v := range dirty {
-				if v {
-					t.lossy[i] = lv.q < 78
-				}
-			}
-		} else if time.Since(lastDirty) > 600*time.Millisecond {
-			// Картинка замерла: дошлём резкую версию небольшими порциями.
-			m, n := make([]bool, len(t.lossy)), 0
-			for i, v := range t.lossy {
-				if v && n < 60 {
-					m[i], t.lossy[i] = true, false
-					n++
-				}
-			}
-			rs = t.rects(m)
-			lastSentQ = 78
-		}
-		if len(rs) > 0 {
-			seq++
-			b, err := encodeFrame(img, seq, rs, lastSentQ)
-			if err != nil {
-				log.Print("кодирование: ", err)
-				return
-			}
-			s.mu.Lock()
-			s.inflight[seq] = sent{time.Now(), len(b)}
-			s.mu.Unlock()
-			s.write(websocket.MessageBinary, b)
-		}
-		gap := time.Second / time.Duration(lv.fps)
-		if time.Since(lastDirty) > 3*time.Second {
-			gap = 200 * time.Millisecond
-		}
-		sleep(max(gap-time.Since(start), 5*time.Millisecond))
-		// Ввод будит цикл раньше срока, но не чаще ~25 кадров в секунду.
-		if d := 40*time.Millisecond - time.Since(start); d > 0 {
-			time.Sleep(d)
+		if isVideo {
+			vid.push(f, changed, fps)
+		} else {
+			pic.push(f)
 		}
 	}
+}
+
+// pictures отправляет изменившиеся участки картинками JPEG.
+type pictures struct {
+	s         *session
+	t         tiler
+	seq       uint32
+	lastDirty time.Time
+	lastLvl   int
+}
+
+func (p *pictures) push(f *Frame) {
+	s := p.s
+	s.mu.Lock()
+	li := s.currentLevel()
+	s.mu.Unlock()
+	lv := levels[li]
+	if li+1 != p.lastLvl {
+		p.lastLvl = li + 1
+		s.sendJSON(map[string]any{"t": "level", "n": li})
+	}
+	img := shrink(f.rgba(), scaleFor(f.W)*lv.scale)
+	dirty := p.t.diff(img)
+	rs, q := p.t.rects(dirty), lv.q
+	if len(rs) > 0 {
+		p.lastDirty = time.Now()
+		for i, v := range dirty {
+			if v {
+				p.t.lossy[i] = lv.q < 78
+			}
+		}
+	} else if time.Since(p.lastDirty) > 600*time.Millisecond {
+		// Картинка замерла: дошлём резкую версию небольшими порциями.
+		m, n := make([]bool, len(p.t.lossy)), 0
+		for i, v := range p.t.lossy {
+			if v && n < 60 {
+				m[i], p.t.lossy[i] = true, false
+				n++
+			}
+		}
+		rs, q = p.t.rects(m), 78
+	}
+	if len(rs) == 0 {
+		return
+	}
+	p.seq++
+	b, err := encodeFrame(img, p.seq, rs, q)
+	if err != nil {
+		log.Print("кодирование: ", err)
+		s.cancel()
+		return
+	}
+	s.sendFrame(p.seq, b, false, false)
+}
+
+// scaleFor: экраны шире 2600 точек уменьшаются в целое число раз.
+func scaleFor(w int) int {
+	n := 1
+	for w/n > 2600 {
+		n++
+	}
+	return n
+}
+
+func (s *session) sendFrame(seq uint32, b []byte, key, video bool) {
+	s.mu.Lock()
+	s.inflight[seq] = sent{time.Now(), len(b), key, video}
+	s.mu.Unlock()
+	s.write(websocket.MessageBinary, b)
+}
+
+// video отправляет экран потоком H.264.
+type video struct {
+	s      *session
+	enc    *videoEncoder
+	scale  int
+	prev   *Frame
+	seq    uint32
+	force  bool
+	broken bool
+	still  int // кадров подряд без изменений
+	fps    int
+	bps    int
+	t0     time.Time
+	info   time.Time
+}
+
+func (v *video) close() {
+	if v.enc != nil {
+		v.enc.close()
+		v.enc = nil
+	}
+}
+
+// После остановки картинки ещё немного кадров доводят её до полной чёткости.
+const settleFrames = 25
+
+func (v *video) push(f *Frame, changed bool, fps int) {
+	s := v.s
+	if v.prev == nil || v.prev.W != f.W || v.prev.H != f.H {
+		v.prev = newFrame(f.W, f.H)
+		v.close()
+		changed = true
+		copy(v.prev.Pix, f.Pix)
+	} else if changed {
+		changed = v.update(f)
+	}
+	if changed || v.force {
+		v.still = 0
+	} else if v.still++; v.still > settleFrames {
+		return
+	}
+	s.mu.Lock()
+	bps := s.rate.bps
+	s.mu.Unlock()
+	if v.enc == nil {
+		v.scale = scaleFor(f.W)
+		e, err := newVideoEncoder(f.W/v.scale&^1, f.H/v.scale&^1, fps, bps)
+		if err != nil {
+			log.Print(err, ", перехожу на картинки")
+			v.broken = true
+			return
+		}
+		v.enc, v.fps, v.bps, v.force, v.t0 = e, fps, bps, true, time.Now()
+	} else if fps != v.fps || bps > v.bps*11/10 || bps < v.bps*9/10 {
+		v.enc.rate(fps, bps)
+		v.fps, v.bps = fps, bps
+	}
+	if time.Since(v.info) > 2*time.Second {
+		v.info = time.Now()
+		s.sendJSON(map[string]any{"t": "rate", "n": v.bps, "fps": v.fps})
+	}
+	v.seq++
+	// u8 тип=2, u32 номер, u8 ключевой, u16 ширина, u16 высота, затем H.264 Annex B.
+	head := binary.BigEndian.AppendUint32(make([]byte, 0, 64<<10), v.seq)
+	head = append([]byte{2}, head...)
+	head = append(head, 0)
+	head = binary.BigEndian.AppendUint16(head, uint16(v.enc.w))
+	head = binary.BigEndian.AppendUint16(head, uint16(v.enc.h))
+	b, key, err := v.enc.encode(f, v.scale, v.force, time.Since(v.t0).Milliseconds(), head)
+	if err != nil {
+		log.Print(err, ", перехожу на картинки")
+		v.close()
+		v.broken = true
+		return
+	}
+	if b == nil { // кодек пропустил кадр, чтобы удержать скорость
+		v.still--
+		return
+	}
+	v.force = false
+	if key {
+		b[5] = 1
+	}
+	s.sendFrame(v.seq, b, key, true)
+}
+
+// update запоминает кадр и сообщает, отличается ли он от прошлого.
+func (v *video) update(f *Frame) (changed bool) {
+	n := f.W * 4
+	for y := 0; y < f.H; y++ {
+		a, p := f.Pix[y*f.Stride:][:n], v.prev.Pix[y*v.prev.Stride:][:n]
+		if !bytes.Equal(a, p) {
+			changed = true
+			copy(p, a)
+		}
+	}
+	return
 }
 
 func (s *session) release() {
@@ -338,9 +489,24 @@ func (s *session) handle(m inMsg) {
 		s.in.Lock()
 	case "cad":
 		s.in.CtrlAltDel()
+	case "hello":
+		s.mu.Lock()
+		s.video = m.H264
+		s.ready = true
+		s.mu.Unlock()
+	case "keyframe":
+		s.mu.Lock()
+		s.refresh = true
+		clear(s.inflight)
+		s.mu.Unlock()
+	case "compat":
+		s.mu.Lock()
+		s.compat, s.refresh = m.D, true
+		s.mu.Unlock()
 	case "mode":
 		s.mu.Lock()
 		s.mode = m.Mode
+		s.rate.limits(m.Mode)
 		s.mu.Unlock()
 	case "display":
 		s.mu.Lock()

@@ -93,6 +93,7 @@ func agent() error {
 		return errors.New("пароль не задан")
 	}
 	s := &Server{cfg: cfg, in: newInput(), newCap: newCapturer}
+	s.peers.run, s.peers.probe = runTool(tailExe), probePult
 	log.Print("агент слушает 127.0.0.1:" + port)
 	hs := &http.Server{Addr: "127.0.0.1:" + port, Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second}
 	return hs.ListenAndServe()
@@ -247,7 +248,7 @@ func menu() {
 	}
 	for {
 		installed := exists(instExe)
-		fmt.Println("\n=== Пульт ===")
+		fmt.Println("\n=== Пульт " + version + " ===")
 		if !installed {
 			fmt.Println("1. Установить")
 		} else {
@@ -513,6 +514,17 @@ func uninstall() error {
 	return nil
 }
 
+func yes(q string) bool {
+	a := strings.ToLower(ask(q+" (да/нет)", "да"))
+	return a == "да" || a == "д" || a == "y" || a == "yes"
+}
+
+func loggedIn() bool {
+	var q struct{ BackendState string }
+	b, err := exec.Command(tailExe, "status", "--json").Output()
+	return err == nil && json.Unmarshal(b, &q) == nil && q.BackendState == "Running"
+}
+
 func serveStatus() (string, bool) {
 	b, err := exec.Command(tailExe, "serve", "status").CombinedOutput()
 	return string(b), err == nil
@@ -520,9 +532,34 @@ func serveStatus() (string, bool) {
 
 func setupTailscale() {
 	cmd := "tailscale serve --bg " + port
+	manual := "Установите Tailscale с https://tailscale.com/download, войдите и выберите в этом меню пункт 3."
 	if !exists(tailExe) {
-		fmt.Println("Tailscale не найден. Установите его с https://tailscale.com/download, войдите и выберите в этом меню пункт 3.")
-		return
+		if !yes("Для связи с телефоном нужен бесплатный Tailscale. Установить его сейчас?") {
+			fmt.Println(manual)
+			return
+		}
+		c := exec.Command("winget", "install", "--id", "Tailscale.Tailscale", "-e", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements")
+		c.Stdout, c.Stderr = os.Stdout, os.Stderr
+		if err := c.Run(); err != nil || !exists(tailExe) {
+			fmt.Println("Не получилось установить автоматически.", manual)
+			return
+		}
+	}
+	if !loggedIn() {
+		fmt.Println("Сейчас откроется вход в Tailscale. На телефоне и ноуте войдите в тот же аккаунт.")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		c := exec.CommandContext(ctx, tailExe, "login")
+		c.Stdout, c.Stderr = os.Stdout, os.Stderr
+		err := c.Run()
+		cancel()
+		if err != nil || !loggedIn() {
+			fmt.Println("Вход не завершён. Войдите в Tailscale через значок в трее и выберите пункт 3.")
+			return
+		}
+	}
+	// Связь должна работать и до входа в Windows.
+	if out, err := exec.Command(tailExe, "set", "--unattended=true").CombinedOutput(); err != nil {
+		fmt.Printf("Не удалось включить Run unattended, включите его в меню значка Tailscale: %s\n", out)
 	}
 	st, ok := serveStatus()
 	if !ok {
@@ -546,6 +583,9 @@ func setupTailscale() {
 	}
 	var q struct{ Self struct{ DNSName string } }
 	if b, err := exec.Command(tailExe, "status", "--json").Output(); err == nil && json.Unmarshal(b, &q) == nil && q.Self.DNSName != "" {
-		fmt.Println("\nОткройте на телефоне и ноуте:\n\n    https://" + strings.TrimSuffix(q.Self.DNSName, ".") + "\n")
+		u := "https://" + strings.TrimSuffix(q.Self.DNSName, ".") + "/"
+		fmt.Println("\nНаведите камеру телефона (Tailscale на нём должен быть включён):")
+		fmt.Println(qrText(u))
+		fmt.Println("Или откройте на телефоне и ноуте:\n\n    " + u + "\n")
 	}
 }

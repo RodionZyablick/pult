@@ -24,12 +24,16 @@ import (
 //go:embed web
 var webFS embed.FS
 
-const cookieName = "pult"
+const (
+	cookieName = "pult"
+	version    = "2.0.0"
+)
 
 type Server struct {
 	cfg    *Config
 	in     Input
 	newCap func() Capturer
+	peers  peers
 
 	mu     sync.Mutex
 	active *session
@@ -43,12 +47,20 @@ func (s *Server) handler() http.Handler {
 	web, _ := fs.Sub(webFS, "web")
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(web))
+	mux.HandleFunc("GET /pult.apk", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.android.package-archive")
+		http.ServeFileFS(w, r, web, "pult.apk")
+	})
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.HandleFunc("POST /api/logout", s.auth(s.logout))
 	mux.HandleFunc("GET /api/me", s.auth(func(w http.ResponseWriter, r *http.Request) {
 		host, _ := os.Hostname()
-		writeJSON(w, map[string]any{"host": host})
+		writeJSON(w, map[string]any{"host": host, "version": version})
 	}))
+	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"app": "pult", "version": version})
+	})
+	mux.HandleFunc("GET /api/peers", s.auth(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.peers.list()) }))
 	mux.HandleFunc("GET /api/buttons", s.auth(s.getButtons))
 	mux.HandleFunc("PUT /api/buttons", s.auth(s.putButtons))
 	mux.HandleFunc("GET /api/files", s.auth(s.listFiles))
@@ -272,13 +284,13 @@ func (s *Server) putFile(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) ws(w http.ResponseWriter, r *http.Request) {
 	// websocket.Accept сам сверяет Origin с Host.
-	conn, err := websocket.Accept(w, r, nil)
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
 		return
 	}
 	conn.SetReadLimit(4 << 20)
 	ctx, cancel := context.WithCancel(context.Background())
-	ss := &session{conn: conn, ctx: ctx, cancel: cancel, in: s.in, inflight: map[uint32]sent{}, lvl: 1,
+	ss := &session{conn: conn, ctx: ctx, cancel: cancel, in: s.in, inflight: map[uint32]sent{}, lvl: 1, rate: newRate(),
 		wake: make(chan struct{}, 1), keys: map[uint16]bool{}, btns: map[int]bool{}}
 	s.mu.Lock()
 	old := s.active

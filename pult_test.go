@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDiff(t *testing.T) {
@@ -150,5 +151,56 @@ func TestButtons(t *testing.T) {
 		if c := do(h, "PUT", "/api/buttons", body, tok).Code; c != want {
 			t.Error(body, c)
 		}
+	}
+}
+
+func TestRate(t *testing.T) {
+	r, now := newRate(), time.Now()
+	step := func(n int, rtt time.Duration) {
+		for i := 0; i < n; i++ {
+			now = now.Add(16 * time.Millisecond)
+			r.ack(rtt, r.bps/8/60, false, now)
+		}
+	}
+	step(600, 40*time.Millisecond)
+	if r.bps < 10_000_000 {
+		t.Error("на хорошей сети скорость не растёт", r.bps)
+	}
+	step(200, 600*time.Millisecond)
+	if r.bps > 1_500_000 || r.fps("auto") > 30 {
+		t.Error("на забитой сети скорость не упала", r.bps)
+	}
+	step(3000, 50*time.Millisecond)
+	if r.bps < 5_000_000 {
+		t.Error("скорость не восстановилась", r.bps)
+	}
+	r.limits("save")
+	if r.bps > 1_200_000 {
+		t.Error("экономия не действует")
+	}
+	step(3000, 400*time.Millisecond) // просто далёкая сеть, без очереди
+	if r.bps < 1_000_000 {
+		t.Error("постоянная задержка принята за очередь", r.bps)
+	}
+}
+
+func TestPeers(t *testing.T) {
+	calls := 0
+	p := peers{run: func(...string) ([]byte, error) {
+		calls++
+		return []byte(`{"Self":{"HostName":"B","DNSName":"b.x.ts.net.","OS":"windows"},"Peer":{"1":{"HostName":"A","DNSName":"a.x.ts.net.","OS":"windows","Online":true},"2":{"HostName":"tel","DNSName":"t.x.ts.net.","OS":"android","Online":true},"3":{"HostName":"evil","DNSName":"evil.com.","OS":"windows"}}}`), nil
+	}, probe: func(u string) bool { return u == "https://a.x.ts.net/" }}
+	l := p.list()
+	p.list()
+	if len(l) != 2 || !l[0].Self || l[1].Name != "A" || !l[1].Pult || calls != 1 {
+		t.Fatal(l, calls)
+	}
+}
+
+func TestQR(t *testing.T) {
+	q := qrText("https://rabota.tail1234.ts.net/")
+	ls := strings.Split(strings.TrimSpace(q), "\n")
+	if len(ls) < 14 || len([]rune(ls[0])) != len([]rune(ls[5])) {
+		t.Fatal(q)
 	}
 }

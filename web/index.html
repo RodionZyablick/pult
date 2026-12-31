@@ -11,28 +11,38 @@
 </head>
 <body>
 <form id="login" hidden>
+  <img src="icon-192.png" alt="" width="72" height="72">
   <h1>Пульт</h1>
   <label for="pass">Пароль</label>
   <input id="pass" type="password" autocomplete="current-password" required>
   <button class="main">Войти</button>
   <p id="loginErr" role="alert"></p>
+  <p class="getapp" hidden><a class="btn" href="pult.apk" download>Установить приложение</a><a class="btn openapp" href="#">Открыть в приложении</a></p>
 </form>
 
 <main id="app" hidden>
   <div id="stage">
     <div id="view"><canvas id="screen" width="16" height="9"></canvas></div>
-    <svg id="cursor" viewBox="0 0 16 22" aria-hidden="true"><path d="M1 1v16l4-3.6 2.7 6.4 3-1.3L8 12.3h5.6z" fill="#fff" stroke="#000" stroke-width="1.3"/></svg>
+    <div id="cursor" aria-hidden="true">
+      <svg class="arrow" viewBox="0 0 16 22"><path d="M1 1v16l4-3.6 2.7 6.4 3-1.3L8 12.3h5.6z" fill="#fff" stroke="#000" stroke-width="1.3"/></svg>
+      <svg class="beam" viewBox="0 0 10 22"><path d="M2 1.5h6M5 1.5v19M2 20.5h6" stroke="#fff" stroke-width="4"/><path d="M2 1.5h6M5 1.5v19M2 20.5h6" stroke="#000" stroke-width="1.6"/></svg>
+    </div>
     <div id="note" role="status">Подключаюсь…</div>
     <textarea id="kbd" aria-label="Ввод с клавиатуры" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
   </div>
-  <div id="keys" aria-label="Клавиши"></div>
-  <nav id="bar">
-    <button id="bKbd">Клавиши</button>
-    <button id="bPrompt">Промпт</button>
-    <button id="bQuick">Кнопки</button>
-    <button id="bFiles">Файлы</button>
-    <button id="bMore">Ещё</button>
-  </nav>
+    <nav id="dock" aria-label="Панель" hidden>
+      <button id="bKbd"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg><span>Печать</span></button>
+      <button id="bKeys"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="18" height="8" rx="2"/></svg><span>Клавиши</span></button>
+      <button id="bPrompt"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12h5"/></svg><span>Промпт</span></button>
+      <button id="bQuick"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg><span>Кнопки</span></button>
+      <button id="bFiles"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>Файлы</span></button>
+      <button id="bFit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span>Масштаб</span></button>
+      <button id="bPcs"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="14" height="10" rx="2"/><path d="M6 18h6M9 14v4"/><rect x="18" y="8" width="4" height="11" rx="1"/></svg><span>Компы</span></button>
+      <button id="bMore"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg><span>Ещё</span></button>
+    </nav>
+    <button id="fab" aria-label="Открыть панель" aria-expanded="false" aria-controls="dock"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3v13l3.6-3 2.4 6 2.8-1.2-2.4-5.8H19z"/></svg></button>
+  <div id="keys" aria-label="Клавиши" hidden></div>
+  <div id="shade" hidden></div>
 
   <section class="sheet" id="sPrompt" hidden>
     <header><h2>Промпт</h2><button data-close>Закрыть</button></header>
@@ -73,6 +83,13 @@
     <ul id="fList"></ul>
   </section>
 
+  <section class="sheet" id="sPcs" hidden>
+    <header><h2>Мои компьютеры</h2><button data-close>Закрыть</button></header>
+    <p id="pcMsg" class="dim" role="status"></p>
+    <div id="pcList"></div>
+    <p class="dim">Здесь появляются компьютеры с Windows из вашей сети Tailscale. Установите на них Пульт, и к ним можно будет переключиться.</p>
+  </section>
+
   <section class="sheet" id="sMore" hidden>
     <header><h2>Ещё</h2><button data-close>Закрыть</button></header>
     <fieldset id="touch"><legend>Управление пальцем</legend>
@@ -91,7 +108,9 @@
       <button id="mLock">Заблокировать комп</button>
       <button id="mOut">Выйти</button>
     </div>
+    <label class="check"><input type="checkbox" id="mCompat"> Совместимый захват (если экран чёрный)</label>
     <p class="dim" id="stat"></p>
+    <p class="getapp" hidden><a class="btn" href="pult.apk" download>Установить приложение</a><a class="btn openapp" href="#">Открыть в приложении</a></p>
     <p class="dim">Один палец двигает курсор, касание нажимает. Удержание: правая кнопка, удержание и движение: перетаскивание. Два пальца: прокрутка и масштаб.</p>
   </section>
 </main>

@@ -4,12 +4,13 @@ const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
 };
-const canvas = $('screen'), ctx = canvas.getContext('2d', { alpha: false });
+const canvas = $('screen'), ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+const inApp = navigator.userAgent.includes('PultApp');
 const stage = $('stage'), view = $('view'), kbd = $('kbd');
 
 // ---------- Соединение ----------
 let ws = null, open = false, stopped = false, attempt = 0, timer = 0, lastPong = 0, epoch = 0;
-let bytes = 0, level = 0, ping = 0, displayN = 0, displays = 1, noScreen = false;
+let bytes = 0, level = 0, frames = 0, rateInfo = null, method = '', ping = 0, displayN = 0, displays = 1, noScreen = false;
 let queue = Promise.resolve();
 
 function send(o) {
@@ -21,11 +22,12 @@ function send(o) {
 function note(text, btn, fn) {
   const n = $('note');
   n.textContent = text;
+  n.classList.toggle('big', !!btn);
   if (btn) {
     const b = document.createElement('button');
     b.textContent = btn; b.className = 'main';
     b.onclick = fn;
-    n.append(document.createElement('br'), b);
+    n.append(b);
   }
 }
 
@@ -41,15 +43,19 @@ function connect() {
     if (my !== epoch) return;
     open = true; attempt = 0; lastPong = performance.now(); noScreen = false;
     note('');
+    resetDecoder();
+    if (store.get('compat', false)) send({ t: 'compat', d: true });
     send({ t: 'mode', mode: store.get('mode', 'auto') });
     if (displayN) send({ t: 'display', n: displayN });
     if (document.hidden) send({ t: 'pause', d: true });
+    videoOK.then(v => my === epoch && send({ t: 'hello', h264: v && videoFails < 3 }));
   };
   s.onmessage = e => {
     if (my !== epoch) return;
     lastPong = performance.now();
     if (typeof e.data === 'string') return onMsg(JSON.parse(e.data));
     bytes += e.data.byteLength;
+    if (new Uint8Array(e.data, 0, 1)[0] === 2) return video(e.data);
     queue = queue.then(() => my === epoch && draw(e.data)).catch(console.error);
   };
   s.onclose = e => { clearTimeout(guard); lost(my, e.code); };
@@ -79,9 +85,12 @@ setInterval(() => {
   if (!open) return;
   if (performance.now() - lastPong > 15000) return lost(epoch);
   send({ t: 'ping', n: Math.floor(performance.now()) });
-  $('stat').textContent = `Задержка ${ping} мс · качество ${5 - level} из 5 · получено ${(bytes / 1048576).toFixed(1)} МБ`;
+  const f = Math.round((frames - lastFrames) / 4), mb = (bytes - lastBytes) * 8 / 4e6;
+  lastFrames = frames; lastBytes = bytes;
+  $('stat').textContent = [`задержка ${ping} мс`, rateInfo ? `${f} кадр/с` : `качество ${5 - level} из 5`, `${mb.toFixed(1)} Мбит/с`, `${canvas.width}×${canvas.height}`, rateInfo ? 'H.264' : 'JPEG', method, `всего ${(bytes / 1048576).toFixed(0)} МБ`].filter(Boolean).join(' · ');
 }, 4000);
 
+let lastFrames = 0, lastBytes = 0;
 function retryNow() { attempt = 0; if (!open && !stopped && !$('app').hidden) { if (ws) lost(epoch); clearTimeout(timer); connect(); } }
 addEventListener('online', retryNow);
 document.addEventListener('visibilitychange', () => {
@@ -93,14 +102,63 @@ async function wakeLock() { try { await navigator.wakeLock?.request('screen'); }
 function onMsg(m) {
   switch (m.t) {
     case 'pong': ping = Math.max(0, Math.round(performance.now() - m.n)); break;
-    case 'level': level = m.n; break;
+    case 'level': level = m.n; rateInfo = null; break;
+    case 'rate': rateInfo = m; break;
+    case 'method': method = m.s; break;
     case 'displays': displays = m.n; displayN = m.i; $('mDisplay').hidden = m.n < 2; break;
     case 'noscreen': noScreen = true; note('Экран компа сейчас недоступен, жду…'); break;
     case 'cur':
+      setShape(m.s);
       if (performance.now() - localMove > 400) { cur.x = m.x; cur.y = m.y; placeCursor(); }
       break;
     case 'pasted': case 'clip': settle(m); break;
   }
+}
+
+// ---------- Видео ----------
+const videoOK = (async () => {
+  try { return (await VideoDecoder.isConfigSupported({ codec: 'avc1.42E02A', codedWidth: 1920, codedHeight: 1080, optimizeForLatency: true })).supported; } catch { return false; }
+})();
+let dec = null, decKey = '', needKey = true, videoFails = 0;
+function resetDecoder() { try { dec?.close(); } catch {} dec = null; decKey = ''; needKey = true; }
+function decoderFailed(e) {
+  console.warn('декодер', e);
+  resetDecoder();
+  if (++videoFails >= 3) send({ t: 'hello', h264: false }); // видео не идёт: просим картинки
+  send({ t: 'keyframe' });
+}
+function setSize(w, h) { if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; layout(); } }
+function clearNoScreen() { if (noScreen) { noScreen = false; note(''); } }
+
+function video(buf) {
+  const v = new DataView(buf), seq = v.getUint32(1), key = v.getUint8(5) === 1, w = v.getUint16(6), h = v.getUint16(8);
+  const data = new Uint8Array(buf, 10);
+  if (needKey && !key) return send({ t: 'ack', n: seq });
+  if (key) {
+    // Профиль и уровень берём из SPS (NAL 7), он идёт первым в ключевом кадре.
+    let i = 0;
+    while (i < 200 && !(data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && (data[i + 3] & 31) === 7)) i++;
+    const codec = 'avc1.' + [...data.subarray(i + 4, i + 7)].map(x => x.toString(16).padStart(2, '0')).join('');
+    if (!dec || dec.state !== 'configured' || decKey !== codec + w + 'x' + h) {
+      resetDecoder();
+      const my = dec = new VideoDecoder({
+        output(f) {
+          if (my === dec) { setSize(w, h); ctx.drawImage(f, 0, 0, w, h); frames++; clearNoScreen(); }
+          f.close();
+        },
+        error(e) { if (my === dec) decoderFailed(e); },
+      });
+      dec.configure({ codec, codedWidth: w, codedHeight: h, optimizeForLatency: true });
+      decKey = codec + w + 'x' + h;
+    }
+    needKey = false;
+  }
+  try { dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: seq * 1000, data })); } catch (e) { return decoderFailed(e); }
+  // Подтверждаем сразу; если декодер не успевает, комп притормозит.
+  const d = dec, my = epoch, ack = () => my === epoch && send({ t: 'ack', n: seq });
+  if (d.decodeQueueSize <= 4) return ack();
+  const wait = () => { if (d.state !== 'configured' || d.decodeQueueSize <= 4) { d.removeEventListener('dequeue', wait); ack(); } };
+  d.addEventListener('dequeue', wait);
 }
 
 async function draw(buf) {
@@ -114,9 +172,10 @@ async function draw(buf) {
     o += 12 + len;
   }
   const done = await Promise.all(parts);
-  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; layout(); }
+  setSize(w, h);
   for (const [b, x, y] of done) { ctx.drawImage(b, x, y); b.close(); }
-  if (noScreen) { noScreen = false; note(''); }
+  frames++;
+  clearNoScreen();
   send({ t: 'ack', n: seq });
 }
 
@@ -136,6 +195,14 @@ function failPending() { for (const f of pending.values()) f(null); pending.clea
 // ---------- Масштаб и курсор ----------
 let zoom = 1, px = 0, py = 0, fit = 1, localMove = 0;
 const cur = { x: .5, y: .5 };
+let shape = 'default';
+function setShape(s) {
+  if (!s || s === shape) return;
+  shape = s;
+  stage.style.setProperty('--cursor', s); // на ноутбуке курсор рисует сама система, без задержки
+  $('cursor').dataset.s = s;
+}
+function fillZoom() { return Math.max(stage.clientWidth / canvas.width, stage.clientHeight / canvas.height) / fit; }
 
 function layout() {
   const W = stage.clientWidth, H = stage.clientHeight;
@@ -162,7 +229,6 @@ function follow() { // держать курсор в кадре при увел
   if (y < m) py += m - y; else if (y > H - m) py -= y - (H - m);
   layout();
 }
-new ResizeObserver(() => { $('app').style.setProperty('--bar', $('bar').offsetHeight + 'px'); }).observe($('bar'));
 new ResizeObserver(() => { layout(); if (zoom > 1) follow(); }).observe(stage);
 
 let moveQueued = false;
@@ -188,6 +254,7 @@ const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 stage.addEventListener('pointerdown', e => {
   if (e.target.closest('#note')) return;
   e.preventDefault();
+  closeDock();
   if (e.pointerType === 'mouse') {
     stage.classList.add('mouse');
     stage.setPointerCapture(e.pointerId);
@@ -317,7 +384,8 @@ function typeText(s) {
 const PAD = '\u200b'.repeat(8);
 let was = PAD;
 function resetKbd() { kbd.value = was = PAD; kbd.setSelectionRange(PAD.length, PAD.length); }
-kbd.addEventListener('focus', resetKbd);
+kbd.addEventListener('focus', () => { resetKbd(); if (phone) $('keys').hidden = false; });
+kbd.addEventListener('blur', () => { $('keys').hidden = true; });
 kbd.addEventListener('input', e => {
   const now = kbd.value;
   let i = 0;
@@ -369,21 +437,23 @@ addEventListener('paste', e => {
 function flash(t) { note(t); setTimeout(() => { if (open && !noScreen) note(''); }, 2500); }
 
 $('bKbd').addEventListener('pointerdown', e => e.preventDefault());
+$('bKeys').onclick = () => { closeDock(); $('keys').hidden = !$('keys').hidden; };
 $('bKbd').onclick = () => {
-  closeSheets();
+  closeSheets(); closeDock();
   if (document.activeElement === kbd) kbd.blur(); else kbd.focus({ preventScroll: true });
 };
 
 // ---------- Панели ----------
-const sheets = { bPrompt: 'sPrompt', bQuick: 'sQuick', bFiles: 'sFiles', bMore: 'sMore' };
+const sheets = { bPrompt: 'sPrompt', bQuick: 'sQuick', bFiles: 'sFiles', bPcs: 'sPcs', bMore: 'sMore' };
 function closeSheets() {
-  for (const [b, s] of Object.entries(sheets)) { $(s).hidden = true; $(b).classList.remove('on'); }
+  for (const s of Object.values(sheets)) $(s).hidden = true;
+  $('shade').hidden = true;
 }
+$('shade').onclick = closeSheets;
 for (const [b, s] of Object.entries(sheets)) $(b).onclick = () => {
-  const show = $(s).hidden;
-  closeSheets();
-  if (!show) return;
-  $(s).hidden = false; $(b).classList.add('on');
+  closeSheets(); closeDock();
+  $(s).hidden = $('shade').hidden = false;
+  if (b === 'bPcs') loadPcs();
   if (b === 'bPrompt') { history_(); $('prompt').focus(); }
   if (b === 'bQuick') loadQuick();
   if (b === 'bFiles') loadFiles();
@@ -436,6 +506,61 @@ function history_() {
     b.onclick = () => { prompt_.value = s; store.set('draft', s); prompt_.focus(); };
     return b;
   }));
+}
+
+// Плавающая кнопка: перетаскивается, открывает панель.
+const fab = $('fab');
+let fabAt = store.get('fab', { x: 1, y: .62 }), fabMove = null;
+function placeFab() {
+  const W = stage.clientWidth - 64, H = stage.clientHeight - 64;
+  fab.style.transform = `translate(${8 + fabAt.x * W}px,${8 + fabAt.y * H}px)`;
+}
+new ResizeObserver(placeFab).observe(stage);
+fab.addEventListener('pointerdown', e => { e.preventDefault(); fab.setPointerCapture(e.pointerId); fabMove = { x: e.clientX, y: e.clientY, moved: false }; });
+fab.addEventListener('pointermove', e => {
+  if (!fabMove || (!fabMove.moved && Math.hypot(e.clientX - fabMove.x, e.clientY - fabMove.y) < 8)) return;
+  fabMove.moved = true;
+  const r = stage.getBoundingClientRect();
+  fabAt = { x: Math.min(1, Math.max(0, (e.clientX - r.left - 32) / (r.width - 64))), y: Math.min(1, Math.max(0, (e.clientY - r.top - 32) / (r.height - 64))) };
+  placeFab();
+});
+fab.addEventListener('pointerup', () => {
+  if (!fabMove) return;
+  const m = fabMove.moved;
+  fabMove = null;
+  if (!m) return toggleDock();
+  fabAt.x = fabAt.x < .5 ? 0 : 1; // прилипает к краю
+  store.set('fab', fabAt);
+  placeFab();
+});
+fab.addEventListener('pointercancel', () => { fabMove = null; });
+fab.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); toggleDock(); } });
+function toggleDock() { $('dock').hidden = !$('dock').hidden; fab.setAttribute('aria-expanded', !$('dock').hidden); }
+function closeDock() { $('dock').hidden = true; fab.setAttribute('aria-expanded', false); }
+$('bFit').onclick = () => { closeDock(); const f = fillZoom(); zoom = zoom > 1.01 ? 1 : f > 1.05 ? f : 2; layout(); if (zoom > 1) follow(); };
+// Системная кнопка «назад» в приложении.
+window.pultBack = () => {
+  if (!$('shade').hidden) return closeSheets(), true;
+  if (!$('dock').hidden) return closeDock(), true;
+  return false;
+};
+
+async function loadPcs() {
+  $('pcMsg').textContent = 'Ищу компьютеры в вашей сети…';
+  try {
+    const l = await (await api('peers')).json();
+    $('pcMsg').textContent = l.length ? '' : 'Список недоступен: на этом компе не отвечает Tailscale.';
+    $('pcList').replaceChildren(...l.map(p => {
+      const b = document.createElement('button'), n = document.createElement('b'), s = document.createElement('span');
+      n.textContent = p.name;
+      s.textContent = p.self ? 'Вы здесь' : !p.online ? 'Не в сети' : p.pult ? 'Подключиться' : 'Пульт не установлен';
+      b.className = p.pult && p.online ? 'live' : '';
+      b.disabled = p.self || !p.pult || !p.online;
+      b.onclick = () => { location.href = p.url; };
+      b.append(n, s);
+      return b;
+    }));
+  } catch (e) { $('pcMsg').textContent = e.message; }
 }
 
 let quick = [];
@@ -505,6 +630,9 @@ for (const [name, def] of [['touch', 'pad'], ['mode', 'auto']]) for (const r of 
   r.onchange = () => { store.set(name, r.value); if (name === 'mode') send({ t: 'mode', mode: r.value }); };
 }
 $('mDisplay').onclick = () => { displayN = (displayN + 1) % displays; send({ t: 'display', n: displayN }); closeSheets(); };
+$('mCompat').checked = store.get('compat', false);
+$('mCompat').onchange = e => { store.set('compat', e.target.checked); send({ t: 'compat', d: e.target.checked }); };
+$('mFull').hidden = inApp;
 $('mFull').onclick = async () => {
   closeSheets();
   if (document.fullscreenElement) return document.exitFullscreen();
@@ -535,5 +663,9 @@ $('login').onsubmit = async e => {
     start();
   } catch (err) { $('loginErr').textContent = err.message; }
 };
-navigator.serviceWorker?.register('sw.js').catch(() => {});
+if (!inApp) navigator.serviceWorker?.register('sw.js').catch(() => {});
+const android = /Android/.test(navigator.userAgent) && !inApp;
+document.querySelectorAll('.getapp').forEach(x => x.hidden = !android);
+document.querySelectorAll('.openapp').forEach(x => x.href = 'pult://open?host=' + encodeURIComponent(location.host));
+if (phone) $('bKeys').hidden = true;
 fetch('api/me').then(r => r.status === 401 ? showLogin() : start(), start);
